@@ -1,0 +1,287 @@
+import asyncio
+import json
+import sys
+import threading
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock
+
+import boto3
+import pytest
+from moto import mock_aws
+from mypy_boto3_s3 import S3Client
+from sqlalchemy import Engine, create_engine, insert
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from s3_refcheck import CleanupError, Finding, S3Cleaner
+from s3_refcheck.cli import main
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Asset(Base):
+    __tablename__ = "assets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str | None]
+    url: Mapped[str | None]
+
+
+@pytest.fixture
+def s3(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Client]:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("MOTO_S3_DEFAULT_MAX_KEYS", "2")
+    with mock_aws():
+        client = boto3.client("s3")
+        client.create_bucket(Bucket="media")
+        yield client
+        client.close()
+
+
+@pytest.fixture
+def engine(tmp_path: Path) -> Iterator[Engine]:
+    db = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    Base.metadata.create_all(db)
+    yield db
+    db.dispose()
+
+
+async def test_scan_respects_scope_and_deduplicates_keys(s3: S3Client, engine: Engine):
+    for key in ["pics/a b.png ", "pics/x?#+%", "pics/unused", "pics/sub/unused", "other"]:
+        s3.put_object(Bucket="media", Key=key, Body=b"abc")
+    with engine.begin() as conn:
+        conn.execute(
+            insert(Asset),
+            [
+                {"key": "pics/x?#+%", "url": "/media/pics/a%20b.png%20?v=1#anchor"},
+                {"key": "pics/absent", "url": "/media/pics/absent"},
+                {"key": None, "url": ""},
+                {"key": "pics/sub/missing", "url": "/media/other"},
+            ],
+        )
+    cleaner = S3Cleaner(
+        client=s3,
+        engine=engine,
+        bucket="media",
+        references=[Asset.key, Asset.url],
+        prefix="pics/",
+        root_only=True,
+        url_prefix="/media/",
+        min_age=timedelta(0),
+    )
+    findings: list[Finding] = []
+    report = await cleaner.scan(on_finding=findings.append)
+    assert report.total_objects == 3
+    assert report.referenced_objects == 2
+    assert report.orphaned_objects == report.missing_keys == 1
+    assert report.reclaimable_bytes == 3
+    assert findings == [
+        Finding(kind="missing", key="pics/absent", size_bytes=None),
+        Finding(kind="orphan", key="pics/unused", size_bytes=3),
+    ]
+
+
+async def test_recheck_before_deleting(s3: S3Client, engine: Engine):
+    for key in ["old", "new", "unused"]:
+        s3.put_object(Bucket="media", Key=key, Body=b"a")
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="old"))
+    recent = await S3Cleaner(
+        client=s3, engine=engine, bucket="media", references=[Asset.key]
+    ).scan()
+    assert recent.recent_objects == 2 and recent.confirmation is None
+    cleaner = S3Cleaner(
+        client=s3, engine=engine, bucket="media", references=[Asset.key], min_age=timedelta(0)
+    )
+    first = await cleaner.scan()
+    assert first.confirmation
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="new"))
+    with pytest.raises(CleanupError):
+        await cleaner.clean(first.confirmation)
+    second = await cleaner.scan()
+    assert second.confirmation
+    s3.put_object(Bucket="media", Key="unused", Body=b"b")
+    with pytest.raises(CleanupError):
+        await cleaner.clean(second.confirmation)
+    final = await cleaner.scan()
+    assert final.confirmation and final.total_objects == 3
+    assert await cleaner.clean(final.confirmation) == 1
+    assert (await cleaner.scan()).referenced_objects == 2
+
+
+async def test_no_matching_references(s3: S3Client, engine: Engine):
+    s3.put_object(Bucket="media", Key="file", Body=b"data")
+    cleaner = S3Cleaner(
+        client=s3, engine=engine, bucket="media", references=[Asset.url], min_age=timedelta(0)
+    )
+    report = await cleaner.scan()
+    assert report.orphaned_objects == 1 and report.confirmation is None
+    with pytest.raises(CleanupError):
+        await cleaner.clean("")
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(url="https://cdn.example.org/file"))
+    with pytest.raises(ValueError, match="URL prefix"):
+        await cleaner.scan()
+
+
+def test_relative_url_prefix_cannot_strip_raw_keys(s3: S3Client, engine: Engine):
+    with pytest.raises(ValueError, match="URL prefix"):
+        S3Cleaner(
+            client=s3, engine=engine, bucket="media", references=[Asset.key], url_prefix="images/"
+        )
+
+
+@pytest.mark.parametrize("path", ["dir/%2e%2e/photo.jpg", "photo.jpg "])
+async def test_ambiguous_url_blocks_cleanup_before_scope_filtering(
+    s3: S3Client, engine: Engine, path: str
+):
+    for key in ["keep", "photo.jpg"]:
+        s3.put_object(Bucket="media", Key=key, Body=b"photo")
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="keep"))
+    cleaner = S3Cleaner(
+        client=s3,
+        engine=engine,
+        bucket="media",
+        references=[Asset.key, Asset.url],
+        root_only=True,
+        url_prefix="https://cdn.example.org/media/",
+        min_age=timedelta(0),
+    )
+    report = await cleaner.scan()
+    assert report.confirmation
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(url=f"https://cdn.example.org/media/{path}"))
+    with pytest.raises(ValueError, match="URL"):
+        await cleaner.clean(report.confirmation)
+    assert s3.list_objects_v2(Bucket="media")["KeyCount"] == 2
+
+
+@pytest.mark.parametrize("stage", ["list", "callback", "delete"])
+async def test_cancellation_waits_for_in_flight_work(s3: S3Client, engine: Engine, stage: str):
+    for key in ["keep", "first", "second"]:
+        s3.put_object(Bucket="media", Key=key, Body=b"data")
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="keep"))
+    cleaner = S3Cleaner(
+        client=s3, engine=engine, bucket="media", references=[Asset.key], min_age=timedelta(0)
+    )
+    report = await cleaner.scan()
+    assert report.confirmation
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    calls = []
+
+    def block(*args, **kwargs):
+        calls.append(stage)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+
+    if stage == "callback":
+        task = asyncio.create_task(cleaner.scan(on_finding=block))
+    else:
+        operation = "ListObjectsV2" if stage == "list" else "DeleteObjects"
+        s3.meta.events.register(f"before-call.s3.{operation}", block)
+        task = asyncio.create_task(cleaner.clean(report.confirmation))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == [stage]
+    remaining = s3.list_objects(Bucket="media", MaxKeys=10).get("Contents", [])
+    assert len(remaining) == (1 if stage == "delete" else 3)
+
+
+async def test_delete_uses_etags_and_retries_only_temporary_failures(engine: Engine):
+    with engine.begin() as conn:
+        conn.execute(insert(Asset), [{"key": "0000"}, {"key": "absent"}])
+    client = Mock()
+    client.meta.endpoint_url = "https://s3.example.org"
+    objects = [
+        {
+            "Key": f"{i:04d}",
+            "Size": 1,
+            "LastModified": datetime(2000, 1, 1, tzinfo=UTC),
+            "ETag": f'"etag-{i}"',
+        }
+        for i in range(1002)
+    ]
+    client.get_paginator.return_value.paginate.return_value = [
+        {"Contents": objects[:1000]},
+        {
+            "Contents": [
+                *objects[1000:],
+                {**objects[0], "Key": "recent", "LastModified": datetime.now(UTC)},
+            ]
+        },
+    ]
+    client.delete_objects.side_effect = [
+        {
+            "Deleted": [{"Key": obj["Key"]} for obj in objects[1:1000]],
+            "Errors": [{"Key": "1000", "Code": "SlowDown"}],
+        },
+        {"Deleted": [{"Key": "1000"}]},
+        {"Errors": [{"Key": "1001", "Code": "PreconditionFailed"}]},
+    ]
+    cleaner = S3Cleaner(client=client, engine=engine, bucket="media", references=[Asset.key])
+    findings: list[Finding] = []
+    report = await cleaner.scan(on_finding=findings.append)
+    assert report.confirmation
+    assert report.recent_objects == report.missing_keys == 1
+    with pytest.raises(CleanupError, match="PreconditionFailed"):
+        await cleaner.clean(report.confirmation)
+    batches = [call.kwargs["Delete"]["Objects"] for call in client.delete_objects.call_args_list]
+    assert {obj["Key"] for batch in batches for obj in batch} == {
+        finding.key for finding in findings if finding.kind == "orphan"
+    }
+    assert len(batches[0]) == 1000
+    assert batches[1:] == [
+        [{"Key": "1000", "ETag": '"etag-1000"'}],
+        [{"Key": "1001", "ETag": '"etag-1001"'}],
+    ]
+
+
+def test_cli_with_async_engine(
+    s3: S3Client,
+    engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="pics:v1/a://b"))
+    for key in ["pics:v1/a://b", "remove"]:
+        s3.put_object(Bucket="media", Key=key, Body=b"data")
+    monkeypatch.setenv("DATABASE_URL", str(engine.url.set(drivername="sqlite+aiosqlite")))
+    args = [
+        "s3-refcheck",
+        "--bucket",
+        "media",
+        "--reference",
+        "main.assets.key",
+        "--min-age-hours",
+        "0",
+    ]
+    details = tmp_path / "report.jsonl"
+    monkeypatch.setattr(sys, "argv", [*args, "--details", str(details)])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert json.loads(details.read_text()) == {"key": "remove", "kind": "orphan", "size_bytes": 4}
+    assert s3.list_objects_v2(Bucket="media")["KeyCount"] == 2
+    monkeypatch.setattr(sys, "argv", [*args, "--apply", report["confirmation"]])
+    main()
+    assert json.loads(capsys.readouterr().out) == {"deleted": 1}
+    assert [obj.get("Key") for obj in s3.list_objects_v2(Bucket="media").get("Contents", [])] == [
+        "pics:v1/a://b"
+    ]
