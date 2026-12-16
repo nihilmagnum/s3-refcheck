@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build and test distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23"
+          enable-cache: false
+      - name: Check release tag against pyproject.toml
+        if: github.event_name == 'release'
+        run: |
+          version=$(uv version --short)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected a stable vX.Y.Z tag matching package version $version"
+            exit 1
+          fi
+      - name: Build source distribution and wheel
+        run: uv build --no-sources --out-dir "$RUNNER_TEMP/dist"
+      - name: Test the wheel on Python 3.11 and 3.14
+        run: |
+          for python in 3.11 3.14; do
+            uv sync --locked --all-extras --no-install-project --python "$python"
+            uv pip install --no-deps "$RUNNER_TEMP"/dist/*.whl
+            .venv/bin/python -m pytest -q
+          done
+      - name: Check code style
+        run: |
+          .venv/bin/ruff check
+          .venv/bin/ruff format --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'release'
+        with:
+          name: distributions
+          path: |
+            ${{ runner.temp }}/dist/*.whl
+            ${{ runner.temp }}/dist/*.tar.gz
+          if-no-files-found: error

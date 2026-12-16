@@ -6,15 +6,12 @@ to missing files. Scans are read-only and require no database migrations.
 
 ## Install
 
-Use Python 3.11 or newer. Choose `s3-refcheck[boto3]` or `s3-refcheck[minio]`
-and install your database driver. The base package leaves both SDKs optional.
-An application that already supplies a compatible SDK can use it directly.
-
-From a checkout, choose one of these commands for PostgreSQL with asyncpg.
+Use Python 3.11 or newer. Choose one SDK and install the driver for your
+database. For PostgreSQL with asyncpg, run one of these commands.
 
 ```sh
-python -m pip install '.[boto3]' asyncpg
-python -m pip install '.[minio]' asyncpg
+python -m pip install 's3-refcheck[boto3]' asyncpg
+python -m pip install 's3-refcheck[minio]' asyncpg
 ```
 
 ## CLI
@@ -48,6 +45,8 @@ s3-refcheck --backend minio --endpoint-url http://localhost:9000 \
 
 Both commands print a JSON summary and create a new JSON Lines file. Existing
 files are never overwritten. Each line contains a key, a kind and a size in bytes.
+Object names can contain private data. Keep reports in a private directory.
+On POSIX systems the CLI creates the file with owner-only permissions.
 
 | Kind | Meaning |
 | --- | --- |
@@ -121,8 +120,24 @@ report = await cleaner.scan()
 
 The optional synchronous callback runs in a worker thread. Omit it for a
 summary only. For a reviewed plan, `await cleaner.clean(confirmation)` returns
-the number of deletions confirmed by S3. An invalid plan or failed batch
-raises `CleanupError`. SDK and database exceptions propagate to the caller.
+the number of deletions confirmed by S3.
+
+### Handling errors in 0.3
+
+Catch `s3_refcheck.CleanupError` for all cleanup and storage failures.
+If you previously caught SDK exceptions, switch to these subclasses.
+
+- `PlanChangedError` means the token does not match the current plan.
+  No delete requests were sent.
+- `ObjectMissingError` means S3 reported `NoSuchKey`.
+- `ObjectChangedError` means an ETag check failed. Review the replacement
+  before attempting another cleanup.
+- `StorageError` covers SDK failures and incomplete responses. Its subclass
+  `AccessDeniedError` signals a permissions problem.
+
+An SDK exception, when available, is chained as `__cause__`. Database and
+callback exceptions still propagate unchanged. A failed operation may have
+deleted some objects. Review a new scan before retrying.
 
 Cancelling `scan()` or `clean()` waits for any running worker call or callback
 to finish before raising `CancelledError`. After that, no more findings,
@@ -152,10 +167,18 @@ finishes. A delete batch already sent to S3 may have taken effect.
 
 ## Cleanup guarantees and limits
 
+Start with read-only credentials. Give the database account access only to
+the columns being checked. Grant S3 delete access only for the reviewed scope
+and only when applying a plan. The confirmation token identifies a plan and
+grants no permissions. Use HTTPS for remote endpoints and keep credentials
+out of URLs passed on the command line.
+
 A scan lists S3 pages and reads database rows in batches. A temporary SQLite
 file holds the distinct keys and metadata, so provide enough local temporary
 space. No object bodies are downloaded. The application database needs only
-read access. A synchronous SQLite engine runs on the calling thread.
+read access. Temporary SQLite queries run in worker threads. A synchronous
+SQLite source with a `SingletonThreadPool` or `StaticPool` stays on the
+calling thread to preserve access to in-memory databases.
 
 - Cleanup is disabled when no referenced object matches, no candidates exist
   or a candidate lacks an ETag. With the MinIO SDK, an orphan whose key
@@ -197,3 +220,9 @@ uv build
 
 The tests use Moto, a loopback HTTP server for the MinIO SDK, and temporary
 SQLite databases. No live S3 credentials or database server are needed.
+
+## Security and license
+
+Follow the [security policy](https://github.com/nihilmagnum/s3-refcheck/security/policy)
+to report a vulnerability privately. This project is distributed under the
+[MIT License](https://github.com/nihilmagnum/s3-refcheck/blob/main/LICENSE).
