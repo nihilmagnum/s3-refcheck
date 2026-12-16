@@ -1,5 +1,22 @@
 from .cleaner import S3Cleaner
-from .inventory import Finding, ScanReport
-from .storage import CleanupError
+from .errors import (
+    AccessDeniedError,
+    CleanupError,
+    ObjectChangedError,
+    ObjectMissingError,
+    PlanChangedError,
+    StorageError,
+)
+from .plan import Finding, ScanReport
 
-__all__ = ["CleanupError", "Finding", "S3Cleaner", "ScanReport"]
+__all__ = [
+    "AccessDeniedError",
+    "CleanupError",
+    "Finding",
+    "ObjectChangedError",
+    "ObjectMissingError",
+    "PlanChangedError",
+    "S3Cleaner",
+    "ScanReport",
+    "StorageError",
+]

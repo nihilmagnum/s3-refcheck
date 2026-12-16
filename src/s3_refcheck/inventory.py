@@ -1,45 +1,25 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import sqlite3
-from collections.abc import Callable, Generator, Iterable
-from contextlib import closing
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from tempfile import TemporaryDirectory
 
-
-@dataclass(frozen=True, kw_only=True)
-class StoredObject:
-    key: str
-    size: int
-    etag: str | None
-    modified: datetime
-
-
-@dataclass(frozen=True, kw_only=True)
-class Finding:
-    key: str
-    kind: Literal["missing", "orphan", "recent"]
-    size_bytes: int | None
-
-
-@dataclass(frozen=True, kw_only=True)
-class ScanReport:
-    total_objects: int
-    referenced_objects: int
-    orphaned_objects: int
-    recent_objects: int
-    missing_keys: int
-    reclaimable_bytes: int
-    confirmation: str | None
+from .plan import CleanupPlan, Finding, StoredObject
+from .worker import Worker
 
 
 class Inventory:
     def __init__(self, path: Path) -> None:
         self._path = path
+
+    @classmethod
+    @contextmanager
+    def temporary(cls) -> Iterator[Inventory]:
+        with TemporaryDirectory(prefix="s3-refcheck-") as directory:
+            yield cls(Path(directory) / "inventory.sqlite")
 
     def load_objects(self, objects: Iterable[StoredObject], cutoff: datetime) -> None:
         with closing(sqlite3.connect(self._path)) as db, db:
@@ -56,7 +36,7 @@ class Inventory:
                         obj.size,
                         obj.etag,
                         obj.modified.isoformat(),
-                        "orphan" if obj.modified < cutoff else "recent",
+                        obj.unreferenced_kind(cutoff),
                     )
                     for obj in objects
                 ),
@@ -70,51 +50,39 @@ class Inventory:
                 ((key,) for key in keys),
             )
 
-    def report(
+    def review(
         self,
+        plan: CleanupPlan,
         *,
-        endpoint: str,
-        bucket: str,
-        supports_delete: Callable[[str], bool],
         on_finding: Callable[[Finding], None] | None,
         check_cancelled: Callable[[], None],
-    ) -> ScanReport:
-        digest = hashlib.sha256(json.dumps([endpoint, bucket]).encode())
-        referenced = missing = recent = orphans = size_bytes = 0
-        can_delete_all = True
+    ) -> None:
         with closing(sqlite3.connect(self._path)) as db:
             rows = db.execute("SELECT key, size, etag, modified, kind FROM inventory ORDER BY key")
             for key, size, etag, modified, kind in rows:
                 check_cancelled()
                 if kind is None:
-                    referenced += 1
+                    plan.record_match()
                     continue
-                if kind == "orphan":
-                    orphans += 1
-                    size_bytes += size
-                    can_delete_all = can_delete_all and bool(etag) and supports_delete(key)
-                    digest.update(json.dumps([key, size, etag, modified]).encode())
-                elif kind == "recent":
-                    recent += 1
+                if kind == "missing":
+                    finding = plan.record_missing(key)
                 else:
-                    missing += 1
+                    finding = plan.record_unreferenced(
+                        key=key, size=size, kind=kind, etag=etag, modified=modified
+                    )
                 if on_finding is not None:
-                    on_finding(Finding(key=key, size_bytes=size, kind=kind))
+                    on_finding(finding)
 
-        # Если выбран другой бакет или пустая БД, удалять по такому отчёту нельзя.
-        can_clean = referenced > 0 and orphans > 0 and can_delete_all
-        return ScanReport(
-            total_objects=referenced + orphans + recent,
-            referenced_objects=referenced,
-            orphaned_objects=orphans,
-            recent_objects=recent,
-            missing_keys=missing,
-            reclaimable_bytes=size_bytes,
-            confirmation=digest.hexdigest()[:24] if can_clean else None,
-        )
+    async def batches(self, worker: Worker) -> AsyncIterator[dict[str, str]]:
+        after = None
+        while batch := await worker.run(self._deletion_batch, after):
+            yield batch
+            after = next(reversed(batch))
 
-    def batches(self) -> Generator[dict[str, str], None, None]:
+    def _deletion_batch(self, after: str | None) -> dict[str, str]:
+        query = "SELECT key, etag FROM inventory WHERE kind = 'orphan'"
+        if after is not None:
+            query += " AND key > ?"
+        query += " ORDER BY key LIMIT 1000"
         with closing(sqlite3.connect(self._path)) as db:
-            rows = db.execute("SELECT key, etag FROM inventory WHERE kind = 'orphan' ORDER BY key")
-            while batch := rows.fetchmany(1000):
-                yield dict(batch)
+            return dict(db.execute(query, () if after is None else (after,)))

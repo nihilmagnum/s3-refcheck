@@ -19,6 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from . import CleanupError, Finding, S3Cleaner
+from .storage import Boto3Storage, MinioStorage
 
 if TYPE_CHECKING:
     from minio import Minio
@@ -38,46 +39,43 @@ def _reference(name: str) -> SQLColumnExpression[str]:
 
 @contextmanager
 def _client(backend: str, endpoint_url: str | None) -> Iterator[S3Client | Minio]:
+    endpoint = urlsplit(endpoint_url or "")
+    if endpoint.username is not None or endpoint.query or endpoint.fragment:
+        raise ValueError("Use --endpoint-url without credentials, query or fragment")
     if backend == "boto3":
         import boto3
-        from botocore.exceptions import BotoCoreError, ClientError
 
-        try:
-            with closing(boto3.client("s3", endpoint_url=endpoint_url)) as client:
-                yield client
-        except (BotoCoreError, ClientError) as error:
-            raise CleanupError(str(error)) from error
+        with Boto3Storage.translate_errors():
+            client = boto3.client("s3", endpoint_url=endpoint_url)
+        with closing(client):
+            yield client
         return
 
     from minio import Minio
     from minio.credentials.providers import EnvAWSProvider
-    from minio.error import MinioException
-    from urllib3.exceptions import HTTPError
 
-    endpoint = urlsplit(endpoint_url or "")
     if (
         endpoint.scheme not in ("http", "https")
         or not endpoint.hostname
-        or endpoint.username is not None
         or endpoint.path not in ("", "/")
-        or endpoint.query
-        or endpoint.fragment
     ):
         raise ValueError("MinIO requires --endpoint-url in the form http[s]://host[:port]")
-    try:
-        yield Minio(
+    with MinioStorage.translate_errors():
+        minio = Minio(
             endpoint.netloc,
             secure=endpoint.scheme == "https",
             credentials=EnvAWSProvider(),
             region=os.environ.get("AWS_DEFAULT_REGION"),
         )
-    except (MinioException, HTTPError) as error:
-        raise CleanupError(str(error)) from error
+    yield minio
 
 
 async def _run(args: argparse.Namespace) -> None:
-    url = make_url(os.environ["DATABASE_URL"])
-    engine = create_async_engine(url) if url.get_dialect().is_async else create_engine(url)
+    try:
+        url = make_url(os.environ["DATABASE_URL"])
+        engine = create_async_engine(url) if url.get_dialect().is_async else create_engine(url)
+    except ValueError as error:
+        raise ValueError("Invalid DATABASE_URL") from error
     try:
         with _client(args.backend, args.endpoint_url) as client:
             cleaner = S3Cleaner(
@@ -95,7 +93,12 @@ async def _run(args: argparse.Namespace) -> None:
                 print(json.dumps({"deleted": deleted}))
                 return
             if args.details:
-                with args.details.open("x", encoding="utf-8") as file:
+                with open(
+                    args.details,
+                    "x",
+                    encoding="utf-8",
+                    opener=lambda path, flags: os.open(path, flags, 0o600),
+                ) as file:
 
                     def write_finding(finding: Finding) -> None:
                         print(json.dumps(asdict(finding)), file=file)
@@ -113,7 +116,8 @@ async def _run(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Check an S3 bucket against DATABASE_URL. Read-only unless --apply is given."
+        description="Check an S3 bucket against DATABASE_URL. Read-only unless --apply is given.",
+        allow_abbrev=False,
     )
     parser.add_argument("--bucket", required=True)
     parser.add_argument(

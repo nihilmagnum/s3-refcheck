@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import sqlite3
 import sys
 import threading
 from collections.abc import Iterator
@@ -9,16 +11,26 @@ from unittest.mock import Mock
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from minio import Minio
 from minio.datatypes import Object
 from minio.deleteobjects import DeleteError, DeleteObject
+from minio.error import S3Error
 from moto import mock_aws
 from moto.server import ThreadedMotoServer
 from mypy_boto3_s3 import S3Client
 from sqlalchemy import Engine, create_engine, insert
+from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from s3_refcheck import CleanupError, Finding, S3Cleaner
+from s3_refcheck import (
+    AccessDeniedError,
+    CleanupError,
+    Finding,
+    ObjectChangedError,
+    PlanChangedError,
+    S3Cleaner,
+)
 from s3_refcheck.cli import _client, main
 
 
@@ -127,17 +139,47 @@ async def test_recheck_before_deleting(s3: S3Client, engine: Engine, client: S3C
     assert first.confirmation
     with engine.begin() as conn:
         conn.execute(insert(Asset).values(key="new"))
-    with pytest.raises(CleanupError):
+    with pytest.raises(PlanChangedError):
         await cleaner.clean(first.confirmation)
     second = await cleaner.scan()
     assert second.confirmation
     s3.put_object(Bucket="media", Key="unused", Body=b"b")
-    with pytest.raises(CleanupError):
+    with pytest.raises(PlanChangedError):
         await cleaner.clean(second.confirmation)
     final = await cleaner.scan()
     assert final.confirmation and final.total_objects == 3
     assert await cleaner.clean(final.confirmation) == 1
     assert (await cleaner.scan()).referenced_objects == 2
+
+
+async def test_async_cleanup_keeps_sqlite_off_the_event_loop(
+    s3: S3Client, engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="keep"))
+    for key in ["keep", "remove"]:
+        s3.put_object(Bucket="media", Key=key, Body=b"data")
+    loop_thread = threading.get_ident()
+    threads: set[int] = set()
+    connect = sqlite3.connect
+
+    def trace(*args, **kwargs) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(lambda _: threads.add(threading.get_ident()))
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    db = create_async_engine(engine.url.set(drivername="sqlite+aiosqlite"))
+    try:
+        cleaner = S3Cleaner(
+            client=s3, engine=db, bucket="media", references=[Asset.key], min_age=timedelta(0)
+        )
+        report = await cleaner.scan()
+        assert report.confirmation
+        assert await cleaner.clean(report.confirmation) == 1
+        assert threads and loop_thread not in threads
+    finally:
+        await db.dispose()
 
 
 async def test_cleanup_preserves_distinct_line_endings(
@@ -302,7 +344,7 @@ async def test_delete_uses_etags_and_retries_only_temporary_failures(engine: Eng
     report = await cleaner.scan(on_finding=findings.append)
     assert report.confirmation
     assert report.recent_objects == report.missing_keys == 1
-    with pytest.raises(CleanupError, match="PreconditionFailed"):
+    with pytest.raises(ObjectChangedError, match="PreconditionFailed"):
         await cleaner.clean(report.confirmation)
     batches = [call.kwargs["Delete"]["Objects"] for call in client.delete_objects.call_args_list]
     assert {obj["Key"] for batch in batches for obj in batch} == {
@@ -334,15 +376,102 @@ async def test_minio_rechecks_etags_before_retrying_failed_keys(
     cleaner = S3Cleaner(client=client, engine=engine, bucket="media", references=[Asset.key])
     report = await cleaner.scan()
     assert report.confirmation
-    with pytest.raises(CleanupError, match="Object changed.*second"):
+    with pytest.raises(ObjectChangedError, match="Object changed.*second"):
         await cleaner.clean(report.confirmation)
     remove.assert_called_once_with("media", [DeleteObject("first"), DeleteObject("second")])
     assert [call.args[1] for call in stat.call_args_list] == ["first", "second", "second"]
 
 
+async def test_minio_stops_on_denied_individual_delete(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="keep"))
+    client = Minio("storage.example.org")
+    objects = {
+        key: Object("media", key, datetime(2000, 1, 1, tzinfo=UTC), etag=key, size=1)
+        for key in ["keep", "single\rfile", "other"]
+    }
+    failure = S3Error(Mock(), "AccessDenied", "Forbidden", "media", None, None)
+    batch = Mock(return_value=[])
+    monkeypatch.setattr(client, "list_objects", Mock(return_value=list(objects.values())))
+    monkeypatch.setattr(client, "stat_object", Mock(side_effect=lambda bucket, key: objects[key]))
+    monkeypatch.setattr(client, "remove_object", Mock(side_effect=failure))
+    monkeypatch.setattr(client, "remove_objects", batch)
+    cleaner = S3Cleaner(client=client, engine=engine, bucket="media", references=[Asset.key])
+    report = await cleaner.scan()
+    assert report.confirmation
+    with pytest.raises(AccessDeniedError) as caught:
+        await cleaner.clean(report.confirmation)
+    assert caught.value.__cause__ is failure
+    batch.assert_not_called()
+
+
+async def test_missing_key_does_not_hide_access_denied(
+    s3: S3Client, engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="keep"))
+    for key in ["keep", "missing", "denied"]:
+        s3.put_object(Bucket="media", Key=key, Body=b"data")
+    errors = [{"Key": "missing", "Code": "NoSuchKey"}, {"Key": "denied", "Code": "AccessDenied"}]
+    delete = Mock(return_value={"Errors": errors})
+    monkeypatch.setattr(s3, "delete_objects", delete)
+    cleaner = S3Cleaner(
+        client=s3, engine=engine, bucket="media", references=[Asset.key], min_age=timedelta(0)
+    )
+    report = await cleaner.scan()
+    assert report.confirmation
+    with pytest.raises(AccessDeniedError):
+        await cleaner.clean(report.confirmation)
+    delete.assert_called_once()
+
+
+async def test_scan_translates_sdk_errors(
+    client: S3Client | Minio, engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    if isinstance(client, Minio):
+        failure = S3Error(Mock(), "AccessDenied", "private data", "media", None, None)
+        monkeypatch.setattr(client, "list_objects", Mock(side_effect=failure))
+    else:
+        failure = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "private data"}}, "ListObjectsV2"
+        )
+        monkeypatch.setattr(client, "get_paginator", Mock(side_effect=failure))
+    cleaner = S3Cleaner(client=client, engine=engine, bucket="media", references=[Asset.key])
+    with pytest.raises(AccessDeniedError) as caught:
+        await cleaner.scan()
+    assert caught.value.__cause__ is failure
+    assert "private data" not in str(caught.value)
+
+
 def test_minio_endpoint_requires_a_host():
     with pytest.raises(ValueError, match="endpoint-url"), _client("minio", "http:///"):
         pass
+
+
+def test_cli_keeps_storage_response_out_of_errors(
+    s3: S3Client,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    failure = ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "private request data"}}, "ListObjectsV2"
+    )
+    monkeypatch.setattr(s3, "get_paginator", Mock(side_effect=failure))
+    monkeypatch.setattr(boto3, "client", Mock(return_value=s3))
+    monkeypatch.setenv("DATABASE_URL", str(engine.url))
+    monkeypatch.setattr(
+        sys, "argv", ["s3-refcheck", "--bucket", "media", "--reference", "assets.key"]
+    )
+
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 1
+    error = capsys.readouterr().err
+    assert "AccessDenied" in error
+    assert "private request data" not in error
 
 
 def test_cli_with_async_engine(
@@ -374,6 +503,8 @@ def test_cli_with_async_engine(
     main()
     report = json.loads(capsys.readouterr().out)
     assert json.loads(details.read_text()) == {"key": "remove", "kind": "orphan", "size_bytes": 4}
+    if os.name == "posix":
+        assert details.stat().st_mode & 0o077 == 0
     assert s3.list_objects_v2(Bucket="media")["KeyCount"] == 2
     monkeypatch.setattr(sys, "argv", [*args, "--apply", report["confirmation"]])
     main()
