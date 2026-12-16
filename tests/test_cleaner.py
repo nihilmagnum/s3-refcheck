@@ -1,8 +1,8 @@
 import asyncio
 import json
 import os
-import sqlite3
 import sys
+import tempfile
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -30,6 +30,7 @@ from s3_refcheck import (
     ObjectChangedError,
     PlanChangedError,
     S3Cleaner,
+    StorageError,
 )
 from s3_refcheck.cli import _client, main
 
@@ -96,6 +97,7 @@ async def test_scan_respects_scope_and_deduplicates_keys(
             insert(Asset),
             [
                 {"key": "pics/x?#+%", "url": "/media/pics/a%20b.png%20?v=1#anchor"},
+                {"key": "pics/a b.png ", "url": None},
                 {"key": "pics/absent", "url": "/media/pics/absent"},
                 {"key": None, "url": ""},
                 {"key": "pics/sub/missing", "url": "/media/other"},
@@ -152,34 +154,63 @@ async def test_recheck_before_deleting(s3: S3Client, engine: Engine, client: S3C
     assert (await cleaner.scan()).referenced_objects == 2
 
 
-async def test_async_cleanup_keeps_sqlite_off_the_event_loop(
-    s3: S3Client, engine: Engine, monkeypatch: pytest.MonkeyPatch
+async def test_cleanup_needs_no_temporary_directory(
+    s3: S3Client, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     with engine.begin() as conn:
         conn.execute(insert(Asset).values(key="keep"))
     for key in ["keep", "remove"]:
         s3.put_object(Bucket="media", Key=key, Body=b"data")
-    loop_thread = threading.get_ident()
-    threads: set[int] = set()
-    connect = sqlite3.connect
-
-    def trace(*args, **kwargs) -> sqlite3.Connection:
-        connection = connect(*args, **kwargs)
-        connection.set_trace_callback(lambda _: threads.add(threading.get_ident()))
-        return connection
-
-    monkeypatch.setattr(sqlite3, "connect", trace)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "unavailable"))
     db = create_async_engine(engine.url.set(drivername="sqlite+aiosqlite"))
     try:
         cleaner = S3Cleaner(
             client=s3, engine=db, bucket="media", references=[Asset.key], min_age=timedelta(0)
         )
-        report = await cleaner.scan()
+        threads: list[int] = []
+        report = await cleaner.scan(on_finding=lambda _: threads.append(threading.get_ident()))
         assert report.confirmation
         assert await cleaner.clean(report.confirmation) == 1
-        assert threads and loop_thread not in threads
+        assert threads and threading.get_ident() not in threads
     finally:
         await db.dispose()
+
+
+async def test_disk_scan_matches_memory_and_cleans_up(
+    s3: S3Client, engine: Engine, client: S3Client | Minio, tmp_path: Path
+):
+    with engine.begin() as conn:
+        conn.execute(insert(Asset), [{"key": key} for key in ["keep", "keep", "gone", "gone"]])
+    for key in ["keep", "unused", "another"]:
+        s3.put_object(Bucket="media", Key=key, Body=b"data")
+    directory = tmp_path / "inventory"
+    directory.mkdir()
+
+    def cleaner(spill_dir: Path | None) -> S3Cleaner:
+        return S3Cleaner(
+            client=client,
+            engine=engine,
+            bucket="media",
+            references=[Asset.key],
+            min_age=timedelta(0),
+            spill_dir=spill_dir,
+        )
+
+    findings: list[Finding] = []
+    expected = await cleaner(None).scan(on_finding=findings.append)
+    on_disk = cleaner(directory)
+    actual: list[Finding] = []
+
+    def record(finding: Finding) -> None:
+        assert any(directory.iterdir())
+        actual.append(finding)
+
+    assert await on_disk.scan(on_finding=record) == expected
+    assert actual == findings
+    assert not any(directory.iterdir())
+    assert expected.confirmation
+    assert await on_disk.clean(expected.confirmation) == 2
+    assert not any(directory.iterdir())
 
 
 async def test_cleanup_preserves_distinct_line_endings(
@@ -267,13 +298,22 @@ async def test_ambiguous_url_blocks_cleanup_before_scope_filtering(
 
 
 @pytest.mark.parametrize("stage", ["list", "callback", "delete"])
-async def test_cancellation_waits_for_in_flight_work(s3: S3Client, engine: Engine, stage: str):
+async def test_cancellation_waits_for_in_flight_work(
+    s3: S3Client, engine: Engine, stage: str, tmp_path: Path
+):
     for key in ["keep", "first", "second"]:
         s3.put_object(Bucket="media", Key=key, Body=b"data")
     with engine.begin() as conn:
         conn.execute(insert(Asset).values(key="keep"))
+    directory = tmp_path / "inventory"
+    directory.mkdir()
     cleaner = S3Cleaner(
-        client=s3, engine=engine, bucket="media", references=[Asset.key], min_age=timedelta(0)
+        client=s3,
+        engine=engine,
+        bucket="media",
+        references=[Asset.key],
+        min_age=timedelta(0),
+        spill_dir=directory,
     )
     report = await cleaner.scan()
     assert report.confirmation
@@ -304,11 +344,39 @@ async def test_cancellation_waits_for_in_flight_work(s3: S3Client, engine: Engin
     with pytest.raises(asyncio.CancelledError):
         await task
     assert calls == [stage]
+    assert not any(directory.iterdir())
     remaining = s3.list_objects(Bucket="media", MaxKeys=10).get("Contents", [])
     assert len(remaining) == (1 if stage == "delete" else 3)
 
 
-async def test_delete_uses_etags_and_retries_only_temporary_failures(engine: Engine):
+@pytest.mark.parametrize("disk", [False, True])
+async def test_duplicate_s3_key_blocks_cleanup(engine: Engine, tmp_path: Path, disk: bool):
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="keep"))
+    client = Mock()
+    client.meta.endpoint_url = "https://s3.example.org"
+    obj = {"Key": "old", "ETag": "a", "Size": 1, "LastModified": datetime(2000, 1, 1, tzinfo=UTC)}
+    pages = [{"Contents": [obj, {**obj, "Key": "keep"}]}]
+    client.get_paginator.return_value.paginate.return_value = pages
+    cleaner = S3Cleaner(
+        client=client,
+        engine=engine,
+        bucket="media",
+        references=[Asset.key],
+        spill_dir=tmp_path if disk else None,
+    )
+    report = await cleaner.scan()
+    assert report.confirmation
+    pages.append({"Contents": [obj]})
+    with pytest.raises(StorageError):
+        await cleaner.clean(report.confirmation)
+    client.delete_objects.assert_not_called()
+
+
+@pytest.mark.parametrize("disk", [False, True])
+async def test_delete_uses_etags_and_retries_only_temporary_failures(
+    engine: Engine, tmp_path: Path, disk: bool
+):
     with engine.begin() as conn:
         conn.execute(insert(Asset), [{"key": "0000"}, {"key": "absent"}])
     client = Mock()
@@ -339,11 +407,18 @@ async def test_delete_uses_etags_and_retries_only_temporary_failures(engine: Eng
         {"Deleted": [{"Key": "1000"}]},
         {"Errors": [{"Key": "1001", "Code": "PreconditionFailed"}]},
     ]
-    cleaner = S3Cleaner(client=client, engine=engine, bucket="media", references=[Asset.key])
+    cleaner = S3Cleaner(
+        client=client,
+        engine=engine,
+        bucket="media",
+        references=[Asset.key],
+        spill_dir=tmp_path if disk else None,
+    )
     findings: list[Finding] = []
     report = await cleaner.scan(on_finding=findings.append)
     assert report.confirmation
     assert report.recent_objects == report.missing_keys == 1
+    client.get_paginator.return_value.paginate.return_value.reverse()
     with pytest.raises(ObjectChangedError, match="PreconditionFailed"):
         await cleaner.clean(report.confirmation)
     batches = [call.kwargs["Delete"]["Objects"] for call in client.delete_objects.call_args_list]
@@ -474,6 +549,28 @@ def test_cli_keeps_storage_response_out_of_errors(
     assert "private request data" not in error
 
 
+def test_cli_requires_a_writable_directory_only_in_disk_mode(
+    s3: S3Client,
+    engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    unavailable = str(tmp_path / "unavailable")
+    monkeypatch.setattr(tempfile, "tempdir", unavailable)
+    monkeypatch.setenv("DATABASE_URL", str(engine.url))
+    args = ["s3-refcheck", "--bucket", "media", "--reference", "assets.key"]
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    assert json.loads(capsys.readouterr().out)["total_objects"] == 0
+
+    monkeypatch.setattr(sys, "argv", [*args, "--spill-dir", unavailable])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 1
+    assert unavailable in capsys.readouterr().err
+
+
 def test_cli_with_async_engine(
     s3: S3Client,
     engine: Engine,
@@ -498,6 +595,7 @@ def test_cli_with_async_engine(
     ]
     if minio_host is not None:
         args.extend(["--backend", "minio", "--endpoint-url", f"HTTP://{minio_host}"])
+    args.extend(["--spill-dir", str(tmp_path)])
     details = tmp_path / "report.jsonl"
     monkeypatch.setattr(sys, "argv", [*args, "--details", str(details)])
     main()

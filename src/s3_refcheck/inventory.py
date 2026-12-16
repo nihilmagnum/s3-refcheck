@@ -1,54 +1,33 @@
 from __future__ import annotations
 
-import sqlite3
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator, Callable, Generator, Iterable
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from itertools import chain, islice
 
-from .plan import CleanupPlan, Finding, StoredObject
+from .errors import StorageError
+from .plan import CleanupPlan, Finding, StoredObject, UnreferencedObject
 from .worker import Worker
 
 
-class Inventory:
-    def __init__(self, path: Path) -> None:
-        self._path = path
+@dataclass(frozen=True, kw_only=True, slots=True)
+class MissingObject:
+    key: str
 
-    @classmethod
-    @contextmanager
-    def temporary(cls) -> Iterator[Inventory]:
-        with TemporaryDirectory(prefix="s3-refcheck-") as directory:
-            yield cls(Path(directory) / "inventory.sqlite")
 
-    def load_objects(self, objects: Iterable[StoredObject], cutoff: datetime) -> None:
-        with closing(sqlite3.connect(self._path)) as db, db:
-            db.execute("""
-                CREATE TABLE inventory (
-                    key TEXT PRIMARY KEY, size INTEGER, etag TEXT, modified TEXT, kind TEXT
-                ) WITHOUT ROWID
-            """)
-            db.executemany(
-                "INSERT INTO inventory (key, size, etag, modified, kind) VALUES (?, ?, ?, ?, ?)",
-                (
-                    (
-                        obj.key,
-                        obj.size,
-                        obj.etag,
-                        obj.modified.isoformat(),
-                        obj.unreferenced_kind(cutoff),
-                    )
-                    for obj in objects
-                ),
-            )
+InventoryEntry = UnreferencedObject | MissingObject | None
 
-    def load_references(self, keys: Iterable[str]) -> None:
-        with closing(sqlite3.connect(self._path)) as db, db:
-            db.executemany(
-                "INSERT INTO inventory (key, kind) VALUES (?, 'missing') "
-                "ON CONFLICT(key) DO UPDATE SET kind = NULL WHERE size IS NOT NULL",
-                ((key,) for key in keys),
-            )
+
+class Inventory(ABC):
+    BATCH_SIZE = 1000
+
+    @abstractmethod
+    def load_objects(self, objects: Iterable[StoredObject], cutoff: datetime) -> None: ...
+
+    @abstractmethod
+    def mark_referenced(self, keys: Iterable[str]) -> None: ...
 
     def review(
         self,
@@ -57,32 +36,70 @@ class Inventory:
         on_finding: Callable[[Finding], None] | None,
         check_cancelled: Callable[[], None],
     ) -> None:
-        with closing(sqlite3.connect(self._path)) as db:
-            rows = db.execute("SELECT key, size, etag, modified, kind FROM inventory ORDER BY key")
-            for key, size, etag, modified, kind in rows:
+        with closing(self._entries()) as entries:
+            for entry in entries:
                 check_cancelled()
-                if kind is None:
+                if entry is None:
                     plan.record_match()
                     continue
-                if kind == "missing":
-                    finding = plan.record_missing(key)
+                if isinstance(entry, MissingObject):
+                    finding = plan.record_missing(entry.key)
                 else:
-                    finding = plan.record_unreferenced(
-                        key=key, size=size, kind=kind, etag=etag, modified=modified
-                    )
+                    finding = plan.record_unreferenced(entry)
                 if on_finding is not None:
                     on_finding(finding)
 
-    async def batches(self, worker: Worker) -> AsyncIterator[dict[str, str]]:
-        after = None
-        while batch := await worker.run(self._deletion_batch, after):
-            yield batch
-            after = next(reversed(batch))
+    @abstractmethod
+    def batches(self, worker: Worker) -> AsyncIterator[dict[str, str]]: ...
 
-    def _deletion_batch(self, after: str | None) -> dict[str, str]:
-        query = "SELECT key, etag FROM inventory WHERE kind = 'orphan'"
-        if after is not None:
-            query += " AND key > ?"
-        query += " ORDER BY key LIMIT 1000"
-        with closing(sqlite3.connect(self._path)) as db:
-            return dict(db.execute(query, () if after is None else (after,)))
+    @abstractmethod
+    def _entries(self) -> Generator[InventoryEntry]: ...
+
+
+class MemoryInventory(Inventory):
+    def __init__(self, *, for_deletion: bool) -> None:
+        self._objects: dict[str, StoredObject | None] = {}
+        self._missing: set[str] = set()
+        self._for_deletion = for_deletion
+        self._etags: dict[str, str] = {}
+
+    def load_objects(self, objects: Iterable[StoredObject], cutoff: datetime) -> None:
+        self._cutoff = cutoff
+        for obj in objects:
+            if obj.key in self._objects:
+                raise StorageError("Duplicate object key in S3 listing")
+            self._objects[obj.key] = obj
+
+    def mark_referenced(self, keys: Iterable[str]) -> None:
+        for key in keys:
+            if key in self._objects:
+                # Для повторных ссылок нужен только сам ключ.
+                self._objects[key] = None
+            else:
+                self._missing.add(key)
+
+    async def batches(self, worker: Worker) -> AsyncIterator[dict[str, str]]:
+        remaining = iter(self._etags.items())
+        while batch := dict(islice(remaining, self.BATCH_SIZE)):
+            yield batch
+
+    def _entries(self) -> Generator[InventoryEntry]:
+        # Порядок страниц S3 не должен влиять на подтверждение плана.
+        for key in sorted(chain(self._objects, self._missing)):
+            if key in self._missing:
+                yield MissingObject(key=key)
+            elif (obj := self._objects.pop(key)) is not None:
+                kind = obj.unreferenced_kind(self._cutoff)
+                if self._for_deletion and kind == "orphan" and obj.etag:
+                    self._etags[key] = obj.etag
+                yield UnreferencedObject(
+                    key=key,
+                    size=obj.size,
+                    kind=kind,
+                    etag=obj.etag,
+                    modified=obj.modified.isoformat(),
+                )
+            else:
+                yield None
+        self._objects.clear()
+        self._missing.clear()

@@ -63,6 +63,9 @@ or replace objects for the entire cleanup run.** Repeat the same command,
 replacing `--details findings.jsonl` with `--apply TOKEN` using the reviewed
 token. The CLI repeats the scan and exits with an error if the plan changed.
 
+For large scans, pass `--spill-dir /path/to/scratch` to both the scan and
+`--apply`. See [Inventory storage](#inventory-storage) for disk requirements.
+
 ## Python
 
 Pass a boto3 S3 client or a `minio.Minio` instance and a SQLAlchemy `Engine`
@@ -165,6 +168,29 @@ finishes. A delete batch already sent to S3 may have taken effect.
 - For an S3-compatible service, pass `--endpoint-url` or configure the SDK
   client directly.
 
+## Inventory storage
+
+Each scan lists S3 objects first, then reads database references in batches.
+No object bodies are downloaded.
+
+- **Memory (default)**. Both `scan()` and `clean()` keep the inventory in
+  process memory. Allow room for all object keys and metadata in scope and
+  any distinct missing keys.
+- **Disk**. Set `spill_dir="/path/to/scratch"` on `S3Cleaner` or pass
+  `--spill-dir /path/to/scratch` on the CLI. This uses Python's `sqlite3`
+  module from the start of each operation. Choose an existing writable
+  directory on a disk with enough space for the inventory. A memory-backed
+  directory such as a `tmpfs` mount still consumes RAM.
+
+Each operation creates its own temporary directory in disk mode and removes
+it on completion, error or cancellation. The file can contain private object
+keys. The optional JSONL report is separate. Both modes produce the same
+confirmation token for the same plan.
+
+The application database needs only read access. A synchronous SQLite source
+with a `SingletonThreadPool` or `StaticPool` stays on the calling thread to
+preserve access to in-memory databases.
+
 ## Cleanup guarantees and limits
 
 Start with read-only credentials. Give the database account access only to
@@ -172,13 +198,6 @@ the columns being checked. Grant S3 delete access only for the reviewed scope
 and only when applying a plan. The confirmation token identifies a plan and
 grants no permissions. Use HTTPS for remote endpoints and keep credentials
 out of URLs passed on the command line.
-
-A scan lists S3 pages and reads database rows in batches. A temporary SQLite
-file holds the distinct keys and metadata, so provide enough local temporary
-space. No object bodies are downloaded. The application database needs only
-read access. Temporary SQLite queries run in worker threads. A synchronous
-SQLite source with a `SingletonThreadPool` or `StaticPool` stays on the
-calling thread to preserve access to in-memory databases.
 
 - Cleanup is disabled when no referenced object matches, no candidates exist
   or a candidate lacks an ETag. With the MinIO SDK, an orphan whose key

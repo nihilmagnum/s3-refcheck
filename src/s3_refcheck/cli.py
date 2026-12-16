@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import json
 import os
-import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict
@@ -84,6 +83,7 @@ async def _run(args: argparse.Namespace) -> None:
                 bucket=args.bucket,
                 references=args.reference,
                 min_age=timedelta(hours=args.min_age_hours),
+                spill_dir=args.spill_dir,
                 prefix=args.prefix,
                 root_only=args.root_only,
                 url_prefix=args.url_prefix,
@@ -142,6 +142,12 @@ def main() -> None:
         "--url-prefix", help="Strip an absolute path or full URL ending in '/', e.g. /media/."
     )
     parser.add_argument("--min-age-hours", type=int, default=24, help="Default: 24.")
+    parser.add_argument(
+        "--spill-dir",
+        type=Path,
+        metavar="DIR",
+        help="Store the inventory in a temporary SQLite file in DIR. Default: in memory.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--details", type=Path, help="Stream findings into a new JSONL file.")
     mode.add_argument("--apply", metavar="TOKEN", help="Recheck and delete the confirmed orphans.")
@@ -162,7 +168,6 @@ def main() -> None:
     except (
         CleanupError,
         OSError,
-        sqlite3.Error,
         ValueError,
         ImportError,
         OverflowError,

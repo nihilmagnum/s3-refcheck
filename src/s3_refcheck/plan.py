@@ -10,7 +10,7 @@ from typing import Literal
 from .errors import PlanChangedError
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, kw_only=True, slots=True)
 class StoredObject:
     key: str
     size: int
@@ -19,6 +19,15 @@ class StoredObject:
 
     def unreferenced_kind(self, cutoff: datetime) -> Literal["orphan", "recent"]:
         return "orphan" if self.modified < cutoff else "recent"
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UnreferencedObject:
+    key: str
+    size: int
+    etag: str | None
+    modified: str
+    kind: Literal["orphan", "recent"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,24 +83,16 @@ class CleanupPlan:
         self._missing += 1
         return Finding(key=key, kind="missing", size_bytes=None)
 
-    def record_unreferenced(
-        self,
-        *,
-        key: str,
-        size: int,
-        kind: Literal["orphan", "recent"],
-        etag: str | None,
-        modified: str,
-    ) -> Finding:
-        if kind == "recent":
+    def record_unreferenced(self, obj: UnreferencedObject) -> Finding:
+        if obj.kind == "recent":
             self._recent += 1
         else:
             self._orphans += 1
-            self._bytes += size
-            if not etag or not self._supports_delete(key):
+            self._bytes += obj.size
+            if not obj.etag or not self._supports_delete(obj.key):
                 self._all_deletable = False
-            self._digest.update(json.dumps([key, size, etag, modified]).encode())
-        return Finding(key=key, kind=kind, size_bytes=size)
+            self._digest.update(json.dumps([obj.key, obj.size, obj.etag, obj.modified]).encode())
+        return Finding(key=obj.key, kind=obj.kind, size_bytes=obj.size)
 
     def confirm(self, token: str) -> None:
         expected = self._confirmation

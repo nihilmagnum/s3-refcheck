@@ -21,7 +21,11 @@ class Worker:
             self.check_cancelled()
             return fn(*args, **kwargs)
 
-        work = asyncio.get_running_loop().run_in_executor(None, copy_context().run, execute)
+        return await self.run_to_completion(execute)
+
+    async def run_to_completion(self, fn: Callable[[], T]) -> T:
+        """Даже при отмене дождаться работы, которая ещё стоит в очереди."""
+        work = asyncio.get_running_loop().run_in_executor(None, copy_context().run, fn)
         # Отмена задачи не останавливает поток. До его выхода нельзя закрывать ресурсы сверки.
         cancellation = None
         while not work.done():
