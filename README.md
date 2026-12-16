@@ -6,16 +6,26 @@ to missing files. Scans are read-only and require no database migrations.
 
 ## Install
 
-Use Python 3.11 or newer. From a checkout, install the package and the driver
-for your database. For example, with PostgreSQL and asyncpg, run
-`python -m pip install . asyncpg`. The CLI uses the standard boto3 credentials
-and region configuration.
+Use Python 3.11 or newer. Choose `s3-refcheck[boto3]` or `s3-refcheck[minio]`
+and install your database driver. The base package leaves both SDKs optional.
+An application that already supplies a compatible SDK can use it directly.
+
+From a checkout, choose one of these commands for PostgreSQL with asyncpg.
+
+```sh
+python -m pip install '.[boto3]' asyncpg
+python -m pip install '.[minio]' asyncpg
+```
 
 ## CLI
 
 Set `DATABASE_URL` to a SQLAlchemy URL such as
 `postgresql+asyncpg://localhost/catalog`. List **every** column that can
 reference an object in the selected scope.
+
+The CLI uses the installed SDK. If both are present it defaults to boto3.
+Use `--backend boto3` or `--backend minio` to choose explicitly. Boto3 uses
+its standard credential and region configuration.
 
 ```sh
 s3-refcheck --bucket media \
@@ -24,8 +34,20 @@ s3-refcheck --bucket media \
   --prefix images/ --details findings.jsonl
 ```
 
-This prints a JSON summary and creates a new JSON Lines file. Existing files
-are never overwritten. Each line contains a key, a kind and a size in bytes.
+With the MinIO SDK, supply an HTTP or HTTPS endpoint with just the host
+and optional port. Set
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The CLI also reads
+`AWS_SESSION_TOKEN` and `AWS_DEFAULT_REGION` when set.
+
+```sh
+s3-refcheck --backend minio --endpoint-url http://localhost:9000 \
+  --bucket media --reference users.avatar_key --reference articles.cover_url \
+  --url-prefix https://cdn.example.org/media/ \
+  --prefix images/ --details findings.jsonl
+```
+
+Both commands print a JSON summary and create a new JSON Lines file. Existing
+files are never overwritten. Each line contains a key, a kind and a size in bytes.
 
 | Kind | Meaning |
 | --- | --- |
@@ -44,8 +66,9 @@ token. The CLI repeats the scan and exits with an error if the plan changed.
 
 ## Python
 
-Pass a boto3 S3 client and a SQLAlchemy `Engine` or `AsyncEngine`. The caller
-owns both. ORM attributes and Core columns work with the same API.
+Pass a boto3 S3 client or a `minio.Minio` instance and a SQLAlchemy `Engine`
+or `AsyncEngine`. The caller owns both. ORM attributes and Core columns work
+with the same API.
 
 ```python
 import asyncio
@@ -82,6 +105,20 @@ async def main():
 asyncio.run(main())
 ```
 
+For an existing MinIO client, use the same cleaner directly.
+
+```python
+cleaner = S3Cleaner(
+    client=minio_client,
+    engine=engine,
+    bucket="media",
+    references=[users.c.avatar_key, articles.c.cover_url],
+    url_prefix="https://cdn.example.org/media/",
+    prefix="images/",
+)
+report = await cleaner.scan()
+```
+
 The optional synchronous callback runs in a worker thread. Omit it for a
 summary only. For a reviewed plan, `await cleaner.clean(confirmation)` returns
 the number of deletions confirmed by S3. An invalid plan or failed batch
@@ -110,7 +147,7 @@ finishes. A delete batch already sent to S3 may have taken effect.
   to exclude nested keys, or use it alone for files in the bucket root.
 - `--min-age-hours` sets the grace period (`min_age=timedelta(...)` in Python).
   Choose a value longer than the delay between uploads and database commits.
-- For an S3-compatible service, pass `--endpoint-url` or configure the boto3
+- For an S3-compatible service, pass `--endpoint-url` or configure the SDK
   client directly.
 
 ## Cleanup guarantees and limits
@@ -121,19 +158,29 @@ space. No object bodies are downloaded. The application database needs only
 read access. A synchronous SQLite engine runs on the calling thread.
 
 - Cleanup is disabled when no referenced object matches, no candidates exist
-  or a candidate lacks an ETag. An omitted column or incorrect prefix can still
+  or a candidate lacks an ETag. With the MinIO SDK, an orphan whose key
+  contains a `.` or `..` path segment or consists entirely of whitespace
+  also disables cleanup. The report still lists these orphans, but the
+  confirmation token is null. An omitted column or incorrect prefix can still
   lead to an incomplete reference set. Verify the scope and the report.
-- The token covers the endpoint, bucket and each candidate's key, size, ETag
-  and modification time. Cleanup rescans both sources before the first delete.
-  It cannot lock writers across the database and S3.
-- Requests include the listed ETag for each key. On AWS, scans require
+- The token covers the SDK, endpoint, bucket and each candidate's key, size,
+  ETag and modification time. Cleanup rescans both sources before the first
+  delete. It cannot lock writers across the database and S3.
+- **Boto3** sends the listed ETag for each key. On AWS, scans require
   `s3:ListBucket`. [Conditional deletes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)
   also require `s3:GetObject` and `s3:DeleteObject`. Some compatible servers
   [omit ETags from the delete request model](https://github.com/minio/minio/blob/RELEASE.2025-09-07T16-13-09Z/cmd/api-datatypes.go#L52-L71).
   Treat cleanup on those servers as unconditional after the rescan.
-- Deletes run in batches of up to 1,000. Individual transient failures get
-  up to two retries. An error can leave earlier deletions in place. Rescan
-  before trying again.
+- **MinIO SDK** checks each ETag with one extra `HEAD` request per candidate
+  before each batch or retry. This requires permission to read object metadata.
+  A mismatch stops the batch. The SDK's `remove_objects` operation cannot
+  include ETags, so an object replaced after its check can still be deleted.
+  Keep writers paused until cleanup finishes.
+- Deletes run in batches of up to 1,000. The MinIO adapter deletes keys
+  containing carriage returns or characters forbidden in XML individually
+  so the server receives the exact key. Individual transient failures get up
+  to two retries. An error can leave earlier deletions in place. Rescan before
+  trying again.
 - Only current objects are listed. In versioned buckets, a delete can create
   a delete marker and leave older versions billable. The byte estimate sums
   current candidates only.
@@ -148,5 +195,5 @@ uv run ruff format --check
 uv build
 ```
 
-The tests use Moto and temporary SQLite databases. No live S3 credentials
-or database server are needed.
+The tests use Moto, a loopback HTTP server for the MinIO SDK, and temporary
+SQLite databases. No live S3 credentials or database server are needed.

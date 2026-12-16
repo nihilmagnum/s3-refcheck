@@ -1,13 +1,16 @@
 [project]
 name = "s3-refcheck"
-version = "0.1.0"
+version = "0.2.0"
 description = "Audit S3 objects against existing SQLAlchemy columns and clean up unreferenced files."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "boto3>=1.40.50,<2",
     "sqlalchemy[asyncio]>=2.0.24,<3",
 ]
+
+[project.optional-dependencies]
+boto3 = ["boto3>=1.40.50,<2"]
+minio = ["minio>=7.2.20,<8"]
 
 [project.scripts]
 s3-refcheck = "s3_refcheck.cli:main"
@@ -22,8 +25,10 @@ exclude = ["/.github"]
 [dependency-groups]
 dev = [
     "aiosqlite>=0.20",
-    "moto[s3]>=5.1",
     "boto3-stubs[s3]>=1.40.50",
+    "flask-cors",
+    "minio",
+    "moto[s3]>=5.1",
     "pytest>=8.2",
     "pytest-asyncio>=1",
     "ruff>=0.11",

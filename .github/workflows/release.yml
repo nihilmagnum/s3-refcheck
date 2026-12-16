@@ -36,7 +36,7 @@ jobs:
       - name: Test the wheel on Python 3.11 and 3.14
         run: |
           for python in 3.11 3.14; do
-            uv sync --locked --no-install-project --python "$python"
+            uv sync --locked --all-extras --no-install-project --python "$python"
             uv pip install --no-deps "$RUNNER_TEMP"/dist/*.whl
             .venv/bin/python -m pytest -q
           done

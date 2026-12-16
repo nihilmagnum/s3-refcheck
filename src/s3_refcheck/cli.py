@@ -1,21 +1,30 @@
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json
 import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import timedelta
+from importlib.util import find_spec
 from pathlib import Path
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
-import boto3
-from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import SQLColumnExpression, String, column, create_engine, make_url, table
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from .cleaner import CleanupError, S3Cleaner
-from .inventory import Finding
+from . import CleanupError, Finding, S3Cleaner
+
+if TYPE_CHECKING:
+    from minio import Minio
+    from mypy_boto3_s3 import S3Client
+
+_BACKENDS = ("boto3", "minio")
 
 
 def _reference(name: str) -> SQLColumnExpression[str]:
@@ -27,12 +36,50 @@ def _reference(name: str) -> SQLColumnExpression[str]:
     return source.c[parts[-1]]
 
 
+@contextmanager
+def _client(backend: str, endpoint_url: str | None) -> Iterator[S3Client | Minio]:
+    if backend == "boto3":
+        import boto3
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        try:
+            with closing(boto3.client("s3", endpoint_url=endpoint_url)) as client:
+                yield client
+        except (BotoCoreError, ClientError) as error:
+            raise CleanupError(str(error)) from error
+        return
+
+    from minio import Minio
+    from minio.credentials.providers import EnvAWSProvider
+    from minio.error import MinioException
+    from urllib3.exceptions import HTTPError
+
+    endpoint = urlsplit(endpoint_url or "")
+    if (
+        endpoint.scheme not in ("http", "https")
+        or not endpoint.hostname
+        or endpoint.username is not None
+        or endpoint.path not in ("", "/")
+        or endpoint.query
+        or endpoint.fragment
+    ):
+        raise ValueError("MinIO requires --endpoint-url in the form http[s]://host[:port]")
+    try:
+        yield Minio(
+            endpoint.netloc,
+            secure=endpoint.scheme == "https",
+            credentials=EnvAWSProvider(),
+            region=os.environ.get("AWS_DEFAULT_REGION"),
+        )
+    except (MinioException, HTTPError) as error:
+        raise CleanupError(str(error)) from error
+
+
 async def _run(args: argparse.Namespace) -> None:
     url = make_url(os.environ["DATABASE_URL"])
     engine = create_async_engine(url) if url.get_dialect().is_async else create_engine(url)
     try:
-        client = boto3.client("s3", endpoint_url=args.endpoint_url)
-        with closing(client):
+        with _client(args.backend, args.endpoint_url) as client:
             cleaner = S3Cleaner(
                 engine=engine,
                 client=client,
@@ -77,6 +124,11 @@ def main() -> None:
         required=True,
         help="Repeat for every column that can reference this bucket.",
     )
+    parser.add_argument(
+        "--backend",
+        choices=_BACKENDS,
+        help="Use boto3 by default, or minio if it is the only SDK installed.",
+    )
     parser.add_argument("--endpoint-url", help="S3-compatible endpoint, e.g. http://localhost:9000")
     parser.add_argument("--prefix", default="", help="Only check keys starting with this prefix.")
     parser.add_argument(
@@ -90,6 +142,11 @@ def main() -> None:
     mode.add_argument("--details", type=Path, help="Stream findings into a new JSONL file.")
     mode.add_argument("--apply", metavar="TOKEN", help="Recheck and delete the confirmed orphans.")
     args = parser.parse_args()
+    backends = (args.backend,) if args.backend else _BACKENDS
+    args.backend = next((name for name in backends if find_spec(name)), None)
+    if args.backend is None:
+        packages = " or ".join(f"'s3-refcheck[{name}]'" for name in backends)
+        parser.error(f"Install {packages}")
     if not os.environ.get("DATABASE_URL"):
         parser.error("Set DATABASE_URL to a SQLAlchemy connection URL")
     try:
@@ -100,8 +157,6 @@ def main() -> None:
         )
     except (
         CleanupError,
-        BotoCoreError,
-        ClientError,
         OSError,
         sqlite3.Error,
         ValueError,

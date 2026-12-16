@@ -9,13 +9,17 @@ from unittest.mock import Mock
 
 import boto3
 import pytest
+from minio import Minio
+from minio.datatypes import Object
+from minio.deleteobjects import DeleteError, DeleteObject
 from moto import mock_aws
+from moto.server import ThreadedMotoServer
 from mypy_boto3_s3 import S3Client
 from sqlalchemy import Engine, create_engine, insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from s3_refcheck import CleanupError, Finding, S3Cleaner
-from s3_refcheck.cli import main
+from s3_refcheck.cli import _client, main
 
 
 class Base(DeclarativeBase):
@@ -49,7 +53,30 @@ def engine(tmp_path: Path) -> Iterator[Engine]:
     db.dispose()
 
 
-async def test_scan_respects_scope_and_deduplicates_keys(s3: S3Client, engine: Engine):
+@pytest.fixture(params=["boto3", "minio"])
+def minio_host(request: pytest.FixtureRequest) -> Iterator[str | None]:
+    if request.param == "boto3":
+        yield None
+        return
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
+    server.start()
+    try:
+        host, port = server.get_host_and_port()
+        yield f"{host}:{port}"
+    finally:
+        server.stop()
+
+
+@pytest.fixture
+def client(s3: S3Client, minio_host: str | None) -> S3Client | Minio:
+    if minio_host is None:
+        return s3
+    return Minio(minio_host, access_key="test", secret_key="test", secure=False, region="us-east-1")
+
+
+async def test_scan_respects_scope_and_deduplicates_keys(
+    s3: S3Client, engine: Engine, client: S3Client | Minio
+):
     for key in ["pics/a b.png ", "pics/x?#+%", "pics/unused", "pics/sub/unused", "other"]:
         s3.put_object(Bucket="media", Key=key, Body=b"abc")
     with engine.begin() as conn:
@@ -63,7 +90,7 @@ async def test_scan_respects_scope_and_deduplicates_keys(s3: S3Client, engine: E
             ],
         )
     cleaner = S3Cleaner(
-        client=s3,
+        client=client,
         engine=engine,
         bucket="media",
         references=[Asset.key, Asset.url],
@@ -84,17 +111,17 @@ async def test_scan_respects_scope_and_deduplicates_keys(s3: S3Client, engine: E
     ]
 
 
-async def test_recheck_before_deleting(s3: S3Client, engine: Engine):
+async def test_recheck_before_deleting(s3: S3Client, engine: Engine, client: S3Client | Minio):
     for key in ["old", "new", "unused"]:
         s3.put_object(Bucket="media", Key=key, Body=b"a")
     with engine.begin() as conn:
         conn.execute(insert(Asset).values(key="old"))
     recent = await S3Cleaner(
-        client=s3, engine=engine, bucket="media", references=[Asset.key]
+        client=client, engine=engine, bucket="media", references=[Asset.key]
     ).scan()
     assert recent.recent_objects == 2 and recent.confirmation is None
     cleaner = S3Cleaner(
-        client=s3, engine=engine, bucket="media", references=[Asset.key], min_age=timedelta(0)
+        client=client, engine=engine, bucket="media", references=[Asset.key], min_age=timedelta(0)
     )
     first = await cleaner.scan()
     assert first.confirmation
@@ -111,6 +138,42 @@ async def test_recheck_before_deleting(s3: S3Client, engine: Engine):
     assert final.confirmation and final.total_objects == 3
     assert await cleaner.clean(final.confirmation) == 1
     assert (await cleaner.scan()).referenced_objects == 2
+
+
+async def test_cleanup_preserves_distinct_line_endings(
+    s3: S3Client, engine: Engine, client: S3Client | Minio
+):
+    for key in ["name\nfile", "name\rfile", "unused"]:
+        s3.put_object(Bucket="media", Key=key, Body=key.encode())
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="name\nfile"))
+    cleaner = S3Cleaner(
+        client=client, engine=engine, bucket="media", references=[Asset.key], min_age=timedelta(0)
+    )
+    report = await cleaner.scan()
+    assert report.confirmation
+    assert await cleaner.clean(report.confirmation) == 2
+    remaining = s3.list_objects_v2(Bucket="media").get("Contents", [])
+    assert [obj.get("Key") for obj in remaining] == ["name\nfile"]
+
+
+@pytest.mark.parametrize("minio_host", ["minio"], indirect=True)
+@pytest.mark.parametrize("key", ["a/../b", "   "])
+async def test_minio_blocks_only_unaddressable_orphans(
+    s3: S3Client, engine: Engine, client: Minio, key: str
+):
+    for name in ["keep", "unused", key]:
+        s3.put_object(Bucket="media", Key=name, Body=b"data")
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="keep"))
+    cleaner = S3Cleaner(
+        client=client, engine=engine, bucket="media", references=[Asset.key], min_age=timedelta(0)
+    )
+    report = await cleaner.scan()
+    assert report.orphaned_objects == 2 and report.confirmation is None
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key=key))
+    assert (await cleaner.scan()).confirmation
 
 
 async def test_no_matching_references(s3: S3Client, engine: Engine):
@@ -252,9 +315,40 @@ async def test_delete_uses_etags_and_retries_only_temporary_failures(engine: Eng
     ]
 
 
+async def test_minio_rechecks_etags_before_retrying_failed_keys(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+):
+    with engine.begin() as conn:
+        conn.execute(insert(Asset).values(key="keep"))
+    client = Minio("storage.example.org")
+    objects = [
+        Object("media", key, datetime(2000, 1, 1, tzinfo=UTC), etag=key, size=1)
+        for key in ["keep", "first", "second"]
+    ]
+    monkeypatch.setattr(client, "list_objects", Mock(return_value=objects))
+    changed = Object("media", "second", etag="replacement")
+    stat = Mock(side_effect=[objects[1], objects[2], changed])
+    remove = Mock(return_value=iter([DeleteError("SlowDown", None, "second", None)]))
+    monkeypatch.setattr(client, "stat_object", stat)
+    monkeypatch.setattr(client, "remove_objects", remove)
+    cleaner = S3Cleaner(client=client, engine=engine, bucket="media", references=[Asset.key])
+    report = await cleaner.scan()
+    assert report.confirmation
+    with pytest.raises(CleanupError, match="Object changed.*second"):
+        await cleaner.clean(report.confirmation)
+    remove.assert_called_once_with("media", [DeleteObject("first"), DeleteObject("second")])
+    assert [call.args[1] for call in stat.call_args_list] == ["first", "second", "second"]
+
+
+def test_minio_endpoint_requires_a_host():
+    with pytest.raises(ValueError, match="endpoint-url"), _client("minio", "http:///"):
+        pass
+
+
 def test_cli_with_async_engine(
     s3: S3Client,
     engine: Engine,
+    minio_host: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -273,6 +367,8 @@ def test_cli_with_async_engine(
         "--min-age-hours",
         "0",
     ]
+    if minio_host is not None:
+        args.extend(["--backend", "minio", "--endpoint-url", f"HTTP://{minio_host}"])
     details = tmp_path / "report.jsonl"
     monkeypatch.setattr(sys, "argv", [*args, "--details", str(details)])
     main()

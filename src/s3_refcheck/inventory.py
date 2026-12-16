@@ -8,10 +8,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
-
-if TYPE_CHECKING:
-    from mypy_boto3_s3.type_defs import ObjectIdentifierTypeDef
+from typing import Literal
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,12 +75,13 @@ class Inventory:
         *,
         endpoint: str,
         bucket: str,
+        supports_delete: Callable[[str], bool],
         on_finding: Callable[[Finding], None] | None,
         check_cancelled: Callable[[], None],
     ) -> ScanReport:
         digest = hashlib.sha256(json.dumps([endpoint, bucket]).encode())
         referenced = missing = recent = orphans = size_bytes = 0
-        have_etags = True
+        can_delete_all = True
         with closing(sqlite3.connect(self._path)) as db:
             rows = db.execute("SELECT key, size, etag, modified, kind FROM inventory ORDER BY key")
             for key, size, etag, modified, kind in rows:
@@ -94,7 +92,7 @@ class Inventory:
                 if kind == "orphan":
                     orphans += 1
                     size_bytes += size
-                    have_etags = have_etags and bool(etag)
+                    can_delete_all = can_delete_all and bool(etag) and supports_delete(key)
                     digest.update(json.dumps([key, size, etag, modified]).encode())
                 elif kind == "recent":
                     recent += 1
@@ -104,7 +102,7 @@ class Inventory:
                     on_finding(Finding(key=key, size_bytes=size, kind=kind))
 
         # Если выбран другой бакет или пустая БД, удалять по такому отчёту нельзя.
-        can_clean = referenced > 0 and orphans > 0 and have_etags
+        can_clean = referenced > 0 and orphans > 0 and can_delete_all
         return ScanReport(
             total_objects=referenced + orphans + recent,
             referenced_objects=referenced,
@@ -115,8 +113,8 @@ class Inventory:
             confirmation=digest.hexdigest()[:24] if can_clean else None,
         )
 
-    def batches(self) -> Generator[list[ObjectIdentifierTypeDef], None, None]:
+    def batches(self) -> Generator[dict[str, str], None, None]:
         with closing(sqlite3.connect(self._path)) as db:
             rows = db.execute("SELECT key, etag FROM inventory WHERE kind = 'orphan' ORDER BY key")
             while batch := rows.fetchmany(1000):
-                yield [{"Key": key, "ETag": etag} for key, etag in batch]
+                yield dict(batch)
